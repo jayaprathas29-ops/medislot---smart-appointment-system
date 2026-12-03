@@ -1,0 +1,1674 @@
+from flask import Flask, jsonify, request, send_from_directory
+import sqlite3
+from pathlib import Path
+from datetime import datetime, date, timedelta
+import uuid
+
+from family_schedule import create_family_schedule
+
+
+app = Flask(__name__)
+
+BASE_DIR = Path(__file__).resolve().parent
+DATABASE = BASE_DIR / "database.db"
+
+VALID_STATUSES = [
+    "Waiting",
+    "Consulting",
+    "Completed",
+    "Cancelled"
+]
+
+DEFAULT_APPOINTMENT_DURATION = 30
+
+
+# =====================================
+# DATABASE CONNECTION
+# =====================================
+
+def get_db():
+    conn = sqlite3.connect(DATABASE)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+# =====================================
+# DATABASE INITIALIZATION
+# =====================================
+
+def initialize_database():
+
+    conn = get_db()
+
+    try:
+
+        # Create appointments table
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS appointments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                patient_name TEXT NOT NULL,
+                department TEXT NOT NULL,
+                appointment_date TEXT NOT NULL,
+                appointment_time TEXT NOT NULL,
+                token INTEGER UNIQUE NOT NULL,
+                status TEXT DEFAULT 'Waiting',
+                doctor_name TEXT DEFAULT 'Not selected',
+                family_booking_id TEXT,
+                duration_minutes INTEGER DEFAULT 30
+            )
+        """)
+
+        # Check existing columns
+        appointment_columns = [
+            row["name"]
+            for row in conn.execute(
+                "PRAGMA table_info(appointments)"
+            ).fetchall()
+        ]
+
+        # Add missing columns
+        if "status" not in appointment_columns:
+            conn.execute("""
+                ALTER TABLE appointments
+                ADD COLUMN status TEXT DEFAULT 'Waiting'
+            """)
+
+        if "doctor_name" not in appointment_columns:
+            conn.execute("""
+                ALTER TABLE appointments
+                ADD COLUMN doctor_name TEXT DEFAULT 'Not selected'
+            """)
+
+        if "family_booking_id" not in appointment_columns:
+            conn.execute("""
+                ALTER TABLE appointments
+                ADD COLUMN family_booking_id TEXT
+            """)
+
+        if "duration_minutes" not in appointment_columns:
+            conn.execute("""
+                ALTER TABLE appointments
+                ADD COLUMN duration_minutes INTEGER DEFAULT 30
+            """)
+
+        # Fix empty statuses
+        conn.execute("""
+            UPDATE appointments
+            SET status = 'Waiting'
+            WHERE status IS NULL OR TRIM(status) = ''
+        """)
+
+        # Fix empty durations
+        conn.execute("""
+            UPDATE appointments
+            SET duration_minutes = 30
+            WHERE duration_minutes IS NULL
+               OR duration_minutes <= 0
+        """)
+
+        # Remove old department/date/time unique constraint.
+        # Different doctors should be allowed to have
+        # appointments at the same time.
+
+        unique_indexes = conn.execute(
+            "PRAGMA index_list(appointments)"
+        ).fetchall()
+
+        old_constraint_exists = False
+
+        for index in unique_indexes:
+
+            if index["unique"]:
+
+                index_name = index["name"].replace('"', '""')
+
+                index_columns = conn.execute(
+                    f'PRAGMA index_info("{index_name}")'
+                ).fetchall()
+
+                column_names = [
+                    row["name"] for row in index_columns
+                ]
+
+                if column_names == [
+                    "department",
+                    "appointment_date",
+                    "appointment_time"
+                ]:
+                    old_constraint_exists = True
+                    break
+
+        if old_constraint_exists:
+
+            conn.execute("""
+                CREATE TABLE appointments_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    patient_name TEXT NOT NULL,
+                    department TEXT NOT NULL,
+                    appointment_date TEXT NOT NULL,
+                    appointment_time TEXT NOT NULL,
+                    token INTEGER UNIQUE NOT NULL,
+                    status TEXT DEFAULT 'Waiting',
+                    doctor_name TEXT DEFAULT 'Not selected',
+                    family_booking_id TEXT,
+                    duration_minutes INTEGER DEFAULT 30
+                )
+            """)
+
+            conn.execute("""
+                INSERT INTO appointments_new (
+                    id,
+                    patient_name,
+                    department,
+                    appointment_date,
+                    appointment_time,
+                    token,
+                    status,
+                    doctor_name,
+                    family_booking_id,
+                    duration_minutes
+                )
+                SELECT
+                    id,
+                    patient_name,
+                    department,
+                    appointment_date,
+                    appointment_time,
+                    token,
+                    status,
+                    doctor_name,
+                    family_booking_id,
+                    duration_minutes
+                FROM appointments
+            """)
+
+            conn.execute("DROP TABLE appointments")
+
+            conn.execute("""
+                ALTER TABLE appointments_new
+                RENAME TO appointments
+            """)
+
+        # Create doctors table
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS doctors (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                doctor_name TEXT NOT NULL,
+                department TEXT NOT NULL,
+                specialization TEXT,
+                available_days TEXT,
+                available_time TEXT
+            )
+        """)
+
+        # Insert sample doctors if table is empty
+        doctor_count = conn.execute(
+            "SELECT COUNT(*) FROM doctors"
+        ).fetchone()[0]
+
+        if doctor_count == 0:
+
+            sample_doctors = [
+                (
+                    "Dr. Arun Kumar",
+                    "Cardiology",
+                    "Heart Specialist",
+                    "Monday, Wednesday, Friday",
+                    "09:00 AM - 01:00 PM"
+                ),
+                (
+                    "Dr. Priya Sharma",
+                    "Dermatology",
+                    "Skin Specialist",
+                    "Monday, Tuesday, Thursday",
+                    "10:00 AM - 02:00 PM"
+                ),
+                (
+                    "Dr. Ravi Kumar",
+                    "Orthopedics",
+                    "Bone and Joint Specialist",
+                    "Tuesday, Thursday, Saturday",
+                    "09:00 AM - 01:00 PM"
+                ),
+                (
+                    "Dr. Meena Devi",
+                    "Pediatrics",
+                    "Child Specialist",
+                    "Monday, Wednesday, Friday",
+                    "10:00 AM - 02:00 PM"
+                ),
+                (
+                    "Dr. Karthik Raj",
+                    "General Medicine",
+                    "General Physician",
+                    "Monday to Saturday",
+                    "09:00 AM - 04:00 PM"
+                )
+            ]
+
+            conn.executemany("""
+                INSERT INTO doctors (
+                    doctor_name,
+                    department,
+                    specialization,
+                    available_days,
+                    available_time
+                )
+                VALUES (?, ?, ?, ?, ?)
+            """, sample_doctors)
+
+        # Add Neurology doctor if missing
+        neurology_doctor = conn.execute("""
+            SELECT id FROM doctors
+            WHERE doctor_name = ?
+            AND department = ?
+        """, (
+            "Dr. Suresh Kumar",
+            "Neurology"
+        )).fetchone()
+
+        if not neurology_doctor:
+
+            conn.execute("""
+                INSERT INTO doctors (
+                    doctor_name,
+                    department,
+                    specialization,
+                    available_days,
+                    available_time
+                )
+                VALUES (?, ?, ?, ?, ?)
+            """, (
+                "Dr. Suresh Kumar",
+                "Neurology",
+                "Brain and Nerve Specialist",
+                "Monday, Wednesday, Friday",
+                "09:00 AM - 01:00 PM"
+            ))
+
+        # Family booking records
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS family_bookings (
+                family_booking_id TEXT PRIMARY KEY,
+                booking_date TEXT NOT NULL,
+                start_time TEXT NOT NULL,
+                member_count INTEGER NOT NULL,
+                total_clinic_time_minutes INTEGER NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        conn.commit()
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        conn.close()
+
+
+# =====================================
+# TIME AND BOOKING HELPERS
+# =====================================
+
+def parse_appointment_time(time_value):
+    return datetime.strptime(
+        time_value,
+        "%I:%M %p"
+    )
+
+
+def has_appointment_overlap(
+    conn,
+    doctor_name,
+    appointment_date,
+    start_time,
+    end_time,
+    exclude_id=None
+):
+    """
+    Checks whether the requested time interval overlaps
+    another non-cancelled appointment for the same doctor.
+    """
+
+    rows = conn.execute("""
+        SELECT id, appointment_time, duration_minutes
+        FROM appointments
+        WHERE doctor_name = ?
+        AND appointment_date = ?
+        AND status != 'Cancelled'
+    """, (
+        doctor_name,
+        appointment_date
+    )).fetchall()
+
+    for row in rows:
+
+        if exclude_id is not None and row["id"] == exclude_id:
+            continue
+
+        existing_start = parse_appointment_time(
+            row["appointment_time"]
+        )
+
+        duration = row["duration_minutes"] or 30
+
+        existing_end = existing_start + timedelta(
+            minutes=duration
+        )
+
+        # Overlap condition
+        if start_time < existing_end and existing_start < end_time:
+            return True
+
+    return False
+
+
+def check_doctor_slot(
+    conn,
+    doctor_name,
+    department,
+    date_value,
+    start_time,
+    duration_minutes=30
+):
+    """
+    Checks doctor, working day, working hours,
+    and the complete appointment duration.
+    """
+
+    try:
+        selected_date = datetime.strptime(
+            date_value,
+            "%Y-%m-%d"
+        ).date()
+
+        selected_start = datetime.strptime(
+            start_time,
+            "%I:%M %p"
+        )
+
+    except ValueError:
+        return "Invalid appointment date or time."
+
+    if selected_date < date.today():
+        return "Past appointment dates are not allowed."
+
+    selected_end = selected_start + timedelta(
+        minutes=duration_minutes
+    )
+
+    doctor = conn.execute("""
+        SELECT * FROM doctors
+        WHERE doctor_name = ?
+        AND department = ?
+    """, (
+        doctor_name,
+        department
+    )).fetchone()
+
+    if not doctor:
+        return "Invalid doctor selection."
+
+    # Check working day
+    appointment_day = selected_date.strftime("%A")
+    available_days = doctor["available_days"] or ""
+
+    if available_days.strip().lower() == "monday to saturday":
+
+        day_available = appointment_day != "Sunday"
+
+    else:
+
+        available_day_list = [
+            day.strip().lower()
+            for day in available_days.split(",")
+        ]
+
+        day_available = (
+            appointment_day.lower() in available_day_list
+        )
+
+    if not day_available:
+
+        return (
+            f"{doctor_name} is not available on "
+            f"{appointment_day}."
+        )
+
+    # Check complete working time
+    available_time = doctor["available_time"] or ""
+
+    try:
+
+        start_text, end_text = available_time.split(" - ")
+
+        doctor_start = datetime.strptime(
+            start_text.strip(),
+            "%I:%M %p"
+        )
+
+        doctor_end = datetime.strptime(
+            end_text.strip(),
+            "%I:%M %p"
+        )
+
+    except ValueError:
+        return "Doctor availability time is incorrectly configured."
+
+    if (
+        selected_start < doctor_start
+        or selected_end > doctor_end
+    ):
+        return (
+            f"{doctor_name} is available from "
+            f"{available_time}."
+        )
+
+    return None
+
+
+# Keep the original helper name for compatibility
+def check_doctor_availability(
+    conn,
+    doctor_name,
+    department,
+    date_value,
+    time_value
+):
+    return check_doctor_slot(
+        conn,
+        doctor_name,
+        department,
+        date_value,
+        time_value,
+        DEFAULT_APPOINTMENT_DURATION
+    )
+
+
+def get_next_token(conn):
+
+    last = conn.execute("""
+        SELECT MAX(token) AS last_token
+        FROM appointments
+    """).fetchone()
+
+    return max(
+        101,
+        last["last_token"] or 101
+    ) + 1
+
+
+# =====================================
+# HOME PAGE
+# =====================================
+
+@app.route("/")
+def home():
+    return send_from_directory(BASE_DIR, "index.html")
+
+
+# =====================================
+# GET ALL DOCTORS
+# =====================================
+
+@app.route("/api/doctors", methods=["GET"])
+def get_doctors():
+
+    conn = get_db()
+
+    try:
+
+        department = request.args.get(
+            "department",
+            ""
+        ).strip()
+
+        if department:
+
+            rows = conn.execute("""
+                SELECT * FROM doctors
+                WHERE department = ?
+                ORDER BY doctor_name ASC
+            """, (department,)).fetchall()
+
+        else:
+
+            rows = conn.execute("""
+                SELECT * FROM doctors
+                ORDER BY department, doctor_name
+            """).fetchall()
+
+        return jsonify([
+            dict(row) for row in rows
+        ])
+
+    finally:
+        conn.close()
+
+
+# =====================================
+# ADD DOCTOR
+# =====================================
+
+@app.route("/api/doctors", methods=["POST"])
+def add_doctor():
+
+    data = request.get_json(silent=True) or {}
+
+    doctor_name = str(
+        data.get("doctor_name", "")
+    ).strip()
+
+    department = str(
+        data.get("department", "")
+    ).strip()
+
+    specialization = str(
+        data.get("specialization", "")
+    ).strip()
+
+    available_days = str(
+        data.get("available_days", "")
+    ).strip()
+
+    available_time = str(
+        data.get("available_time", "")
+    ).strip()
+
+    if not doctor_name or not department:
+
+        return jsonify({
+            "error": "Doctor name and department are required."
+        }), 400
+
+    conn = get_db()
+
+    try:
+
+        cursor = conn.execute("""
+            INSERT INTO doctors (
+                doctor_name,
+                department,
+                specialization,
+                available_days,
+                available_time
+            )
+            VALUES (?, ?, ?, ?, ?)
+        """, (
+            doctor_name,
+            department,
+            specialization,
+            available_days,
+            available_time
+        ))
+
+        conn.commit()
+
+        return jsonify({
+            "message": "Doctor added successfully!",
+            "doctor_id": cursor.lastrowid
+        }), 201
+
+    finally:
+        conn.close()
+
+
+# =====================================
+# GET ALL APPOINTMENTS
+# =====================================
+
+# =====================================
+# GET ALL APPOINTMENTS
+# SORTED BY DATE AND TIME
+# =====================================
+
+@app.route("/api/appointments", methods=["GET"])
+def get_appointments():
+
+    conn = get_db()
+
+    try:
+
+        rows = conn.execute("""
+            SELECT * FROM appointments
+            ORDER BY
+                appointment_date ASC,
+                appointment_time ASC,
+                id ASC
+        """).fetchall()
+
+        return jsonify([
+            dict(row) for row in rows
+        ])
+
+    finally:
+        conn.close()
+
+
+# =====================================
+# INDIVIDUAL APPOINTMENT BOOKING
+# =====================================
+
+@app.route("/api/appointments", methods=["POST"])
+def book_appointment():
+
+    data = request.get_json(silent=True) or {}
+
+    name = str(
+        data.get("patient_name", "")
+    ).strip()
+
+    department = str(
+        data.get("department", "")
+    ).strip()
+
+    date_value = str(
+        data.get("appointment_date", "")
+    ).strip()
+
+    time_value = str(
+        data.get("appointment_time", "")
+    ).strip()
+
+    doctor_name = str(
+        data.get("doctor_name", "")
+    ).strip()
+
+    if not all([
+        name,
+        department,
+        date_value,
+        time_value,
+        doctor_name
+    ]):
+
+        return jsonify({
+            "error": "Please complete all fields and select a doctor."
+        }), 400
+
+    conn = get_db()
+
+    try:
+
+        availability_error = check_doctor_slot(
+            conn,
+            doctor_name,
+            department,
+            date_value,
+            time_value,
+            DEFAULT_APPOINTMENT_DURATION
+        )
+
+        if availability_error:
+
+            return jsonify({
+                "error": availability_error
+            }), 400
+
+        start_datetime = parse_appointment_time(time_value)
+
+        end_datetime = start_datetime + timedelta(
+            minutes=DEFAULT_APPOINTMENT_DURATION
+        )
+
+        overlap = has_appointment_overlap(
+            conn,
+            doctor_name,
+            date_value,
+            start_datetime,
+            end_datetime
+        )
+
+        if overlap:
+
+            return jsonify({
+                "error": "This doctor's appointment time overlaps with another booking."
+            }), 409
+
+        token = get_next_token(conn)
+
+        conn.execute("""
+            INSERT INTO appointments (
+                patient_name,
+                department,
+                appointment_date,
+                appointment_time,
+                token,
+                status,
+                doctor_name,
+                duration_minutes
+            )
+            VALUES (?, ?, ?, ?, ?, 'Waiting', ?, ?)
+        """, (
+            name,
+            department,
+            date_value,
+            time_value,
+            token,
+            doctor_name,
+            DEFAULT_APPOINTMENT_DURATION
+        ))
+
+        conn.commit()
+
+        return jsonify({
+            "message": "Appointment booked successfully!",
+            "token": token,
+            "doctor_name": doctor_name,
+            "status": "Waiting"
+        }), 201
+
+    except sqlite3.IntegrityError:
+
+        conn.rollback()
+
+        return jsonify({
+            "error": "This appointment could not be saved because of a database conflict."
+        }), 409
+
+    finally:
+        conn.close()
+
+
+# =====================================
+# FAMILY APPOINTMENT BOOKING
+# =====================================
+
+@app.route("/api/family-appointments", methods=["POST"])
+def book_family_appointments():
+
+    data = request.get_json(silent=True) or {}
+
+    appointment_date = str(
+        data.get("appointment_date", "")
+    ).strip()
+
+    start_time = str(
+        data.get("start_time", "")
+    ).strip()
+
+    family_members = data.get("family_members", [])
+
+    if not appointment_date or not start_time:
+
+        return jsonify({
+            "error": "Appointment date and start time are required."
+        }), 400
+
+    if not isinstance(family_members, list) or not family_members:
+
+        return jsonify({
+            "error": "Please add at least one family member."
+        }), 400
+
+    try:
+
+        selected_date = datetime.strptime(
+            appointment_date,
+            "%Y-%m-%d"
+        ).date()
+
+        selected_time = datetime.strptime(
+            start_time,
+            "%H:%M"
+        )
+
+    except ValueError:
+
+        return jsonify({
+            "error": "Invalid appointment date or start time."
+        }), 400
+
+    if selected_date < date.today():
+
+        return jsonify({
+            "error": "Past appointment dates are not allowed."
+        }), 400
+
+    # Validate and prepare family member information
+    prepared_members = []
+
+    conn = get_db()
+
+    try:
+
+        for member in family_members:
+
+            if not isinstance(member, dict):
+
+                return jsonify({
+                    "error": "Invalid family member information."
+                }), 400
+
+            patient_name = str(
+                member.get("name", "")
+            ).strip()
+
+            department = str(
+                member.get("department", "")
+            ).strip()
+
+            doctor_id = member.get("doctor_id")
+
+            if not patient_name or not department or doctor_id is None:
+
+                return jsonify({
+                    "error": "Every family member needs a name, department, and doctor."
+                }), 400
+
+            try:
+                doctor_id = int(doctor_id)
+            except (ValueError, TypeError):
+
+                return jsonify({
+                    "error": "Invalid doctor selection."
+                }), 400
+
+            doctor = conn.execute("""
+                SELECT * FROM doctors
+                WHERE id = ?
+                AND department = ?
+            """, (
+                doctor_id,
+                department
+            )).fetchone()
+
+            if not doctor:
+
+                return jsonify({
+                    "error": f"Selected doctor was not found for {patient_name}."
+                }), 400
+
+            prepared_members.append({
+                "name": patient_name,
+                "department": department,
+                "doctor_id": doctor["id"],
+                "doctor_name": doctor["doctor_name"],
+                "duration_minutes": DEFAULT_APPOINTMENT_DURATION
+            })
+
+        # Generate the family schedule.
+        # Same doctor = sequential appointments.
+        # Different doctors = can start simultaneously.
+
+        schedule_start = (
+            appointment_date + " " + start_time
+        )
+
+        schedule_result = create_family_schedule(
+            prepared_members,
+            schedule_start
+        )
+
+        if not isinstance(schedule_result, dict):
+
+            return jsonify({
+                "error": "Could not generate the family appointment schedule."
+            }), 500
+
+        scheduled_appointments = schedule_result.get(
+            "appointments",
+            []
+        )
+
+        if len(scheduled_appointments) != len(prepared_members):
+
+            return jsonify({
+                "error": "The generated schedule does not include every family member."
+            }), 500
+
+        # Validate every generated appointment before saving.
+        validated_appointments = []
+
+        for item in scheduled_appointments:
+
+            patient_name = item["patient_name"]
+            department = item["department"]
+            doctor_name = item["doctor_name"]
+
+            scheduled_date = item["date"]
+            scheduled_start = item["start_time"]
+            scheduled_end = item["end_time"]
+
+            # Prevent schedules from spilling into another day
+            if scheduled_date != appointment_date:
+
+                return jsonify({
+                    "error": "The family schedule extends into another date. Please select an earlier start time."
+                }), 400
+
+            try:
+
+                start_datetime = datetime.strptime(
+                    scheduled_start,
+                    "%H:%M"
+                )
+
+                end_datetime = datetime.strptime(
+                    scheduled_end,
+                    "%H:%M"
+                )
+
+            except ValueError:
+
+                return jsonify({
+                    "error": "The generated appointment time is invalid."
+                }), 500
+
+            duration_minutes = int(
+                (end_datetime - start_datetime).total_seconds() / 60
+            )
+
+            if duration_minutes <= 0:
+
+                return jsonify({
+                    "error": "Invalid appointment duration in generated schedule."
+                }), 500
+
+            # Convert generated time into the format used by the database
+            start_time_12h = start_datetime.strftime("%I:%M %p")
+
+            availability_error = check_doctor_slot(
+                conn,
+                doctor_name,
+                department,
+                scheduled_date,
+                start_time_12h,
+                duration_minutes
+            )
+
+            if availability_error:
+
+                return jsonify({
+                    "error": f"{patient_name}: {availability_error}"
+                }), 400
+
+            # Check overlap with existing bookings
+            overlap = has_appointment_overlap(
+                conn,
+                doctor_name,
+                scheduled_date,
+                start_datetime,
+                end_datetime
+            )
+
+            if overlap:
+
+                return jsonify({
+                    "error": (
+                        f"{patient_name}'s appointment overlaps "
+                        f"with an existing booking for {doctor_name}."
+                    )
+                }), 409
+
+            validated_appointments.append({
+                "patient_name": patient_name,
+                "department": department,
+                "doctor_name": doctor_name,
+                "appointment_date": scheduled_date,
+                "appointment_time": start_time_12h,
+                "start_datetime": start_datetime,
+                "duration_minutes": duration_minutes
+            })
+
+        # Check overlaps between family members too
+        for i in range(len(validated_appointments)):
+
+            first = validated_appointments[i]
+
+            first_end = first["start_datetime"] + timedelta(
+                minutes=first["duration_minutes"]
+            )
+
+            for j in range(i + 1, len(validated_appointments)):
+
+                second = validated_appointments[j]
+
+                if first["doctor_name"] != second["doctor_name"]:
+                    continue
+
+                second_end = second["start_datetime"] + timedelta(
+                    minutes=second["duration_minutes"]
+                )
+
+                if (
+                    first["start_datetime"] < second_end
+                    and second["start_datetime"] < first_end
+                ):
+
+                    return jsonify({
+                        "error": (
+                            f"Generated appointments for "
+                            f"{first['doctor_name']} overlap."
+                        )
+                    }), 409
+
+        # Save all family appointments together.
+        # BEGIN IMMEDIATE prevents another booking request
+        # from writing during this transaction.
+
+        conn.execute("BEGIN IMMEDIATE")
+
+        family_booking_id = (
+            "FAM-" + uuid.uuid4().hex[:8].upper()
+        )
+
+        total_clinic_time = schedule_result.get(
+            "total_clinic_time_minutes",
+            0
+        )
+
+        conn.execute("""
+            INSERT INTO family_bookings (
+                family_booking_id,
+                booking_date,
+                start_time,
+                member_count,
+                total_clinic_time_minutes
+            )
+            VALUES (?, ?, ?, ?, ?)
+        """, (
+            family_booking_id,
+            appointment_date,
+            start_time,
+            len(validated_appointments),
+            total_clinic_time
+        ))
+
+        saved_appointments = []
+
+        for item in validated_appointments:
+
+            # Recheck conflicts inside the write transaction
+            start_datetime = item["start_datetime"]
+
+            end_datetime = start_datetime + timedelta(
+                minutes=item["duration_minutes"]
+            )
+
+            overlap = has_appointment_overlap(
+                conn,
+                item["doctor_name"],
+                item["appointment_date"],
+                start_datetime,
+                end_datetime
+            )
+
+            if overlap:
+
+                conn.rollback()
+
+                return jsonify({
+                    "error": (
+                        f"Another booking was made for "
+                        f"{item['doctor_name']}. Please try again."
+                    )
+                }), 409
+
+            token = get_next_token(conn)
+
+            cursor = conn.execute("""
+                INSERT INTO appointments (
+                    patient_name,
+                    department,
+                    appointment_date,
+                    appointment_time,
+                    token,
+                    status,
+                    doctor_name,
+                    family_booking_id,
+                    duration_minutes
+                )
+                VALUES (?, ?, ?, ?, ?, 'Waiting', ?, ?, ?)
+            """, (
+                item["patient_name"],
+                item["department"],
+                item["appointment_date"],
+                item["appointment_time"],
+                token,
+                item["doctor_name"],
+                family_booking_id,
+                item["duration_minutes"]
+            ))
+
+            saved_appointments.append({
+                "appointment_id": cursor.lastrowid,
+                "patient_name": item["patient_name"],
+                "department": item["department"],
+                "doctor_name": item["doctor_name"],
+                "appointment_date": item["appointment_date"],
+                "appointment_time": item["appointment_time"],
+                "duration_minutes": item["duration_minutes"],
+                "token": token,
+                "status": "Waiting"
+            })
+
+        conn.commit()
+
+        return jsonify({
+            "message": "Family appointments booked successfully!",
+            "family_booking_id": family_booking_id,
+            "member_count": len(saved_appointments),
+            "appointments": saved_appointments
+        }), 201
+
+    except ValueError as error:
+
+        conn.rollback()
+
+        return jsonify({
+            "error": str(error)
+        }), 400
+
+    except sqlite3.IntegrityError:
+
+        conn.rollback()
+
+        return jsonify({
+            "error": "A database conflict occurred. Please try booking again."
+        }), 409
+
+    except Exception as error:
+
+        conn.rollback()
+
+        app.logger.exception(
+            "Family appointment booking failed"
+        )
+
+        return jsonify({
+            "error": "Family booking failed. Please check the server terminal."
+        }), 500
+
+    finally:
+        conn.close()
+
+
+# =====================================
+# GET FAMILY BOOKING DETAILS
+# =====================================
+
+@app.route(
+    "/api/family-appointments/<family_booking_id>",
+    methods=["GET"]
+)
+def get_family_booking(family_booking_id):
+
+    conn = get_db()
+
+    try:
+
+        booking = conn.execute("""
+            SELECT * FROM family_bookings
+            WHERE family_booking_id = ?
+        """, (family_booking_id,)).fetchone()
+
+        if not booking:
+
+            return jsonify({
+                "error": "Family booking not found."
+            }), 404
+
+        appointments = conn.execute("""
+            SELECT * FROM appointments
+            WHERE family_booking_id = ?
+            ORDER BY appointment_time ASC, id ASC
+        """, (family_booking_id,)).fetchall()
+
+        return jsonify({
+            "family_booking": dict(booking),
+            "appointments": [
+                dict(row) for row in appointments
+            ]
+        })
+
+    finally:
+        conn.close()
+
+# =====================================
+# AUTOMATIC TOKEN REASSIGNMENT
+# =====================================
+
+def rearrange_tokens_by_appointment_time(conn, date_value):
+
+    rows = conn.execute("""
+        SELECT id, token, appointment_time
+        FROM appointments
+        WHERE appointment_date = ?
+        AND status != 'Cancelled'
+        ORDER BY id ASC
+    """, (date_value,)).fetchall()
+
+    if not rows:
+        return {}
+
+    # Sort patients according to appointment time
+    sorted_rows = sorted(
+        rows,
+        key=lambda row: (
+            datetime.strptime(
+                row["appointment_time"], "%I:%M %p"
+            ),
+            row["id"]
+        )
+    )
+
+    # Keep the existing token numbers
+    available_tokens = sorted(
+        row["token"] for row in rows
+    )
+
+    # Temporarily move tokens to negative values.
+    # This avoids conflicts with the UNIQUE token constraint.
+    for row in rows:
+        conn.execute("""
+            UPDATE appointments
+            SET token = ?
+            WHERE id = ?
+        """, (-row["id"], row["id"]))
+
+    # Assign tokens according to appointment time
+    updated_tokens = {}
+
+    for row, token in zip(sorted_rows, available_tokens):
+
+        conn.execute("""
+            UPDATE appointments
+            SET token = ?
+            WHERE id = ?
+        """, (token, row["id"]))
+
+        updated_tokens[row["id"]] = token
+
+    return updated_tokens
+# =====================================
+# SWAP APPOINTMENT
+# =====================================
+
+# =====================================
+# SWAP APPOINTMENT
+# WITH AUTOMATIC TOKEN REASSIGNMENT
+# =====================================
+
+@app.route(
+    "/api/appointments/<int:appointment_id>/swap",
+    methods=["PUT"]
+)
+def swap_appointment(appointment_id):
+
+    data = request.get_json(silent=True) or {}
+
+    new_date = str(
+        data.get("appointment_date", "")
+    ).strip()
+
+    new_time = str(
+        data.get("appointment_time", "")
+    ).strip()
+
+    if not new_date or not new_time:
+        return jsonify({
+            "error": "Please select a new date and time."
+        }), 400
+
+    conn = get_db()
+
+    try:
+
+        conn.execute("BEGIN IMMEDIATE")
+
+        appointment = conn.execute("""
+            SELECT * FROM appointments
+            WHERE id = ?
+        """, (appointment_id,)).fetchone()
+
+        if not appointment:
+            return jsonify({
+                "error": "Appointment not found."
+            }), 404
+
+        if appointment["status"] != "Waiting":
+            return jsonify({
+                "error": "Only waiting appointments can be swapped."
+            }), 400
+
+        old_date = appointment["appointment_date"]
+
+        doctor_name = appointment["doctor_name"]
+        department = appointment["department"]
+
+        duration = appointment["duration_minutes"] or 30
+
+        # Check doctor availability
+        availability_error = check_doctor_slot(
+            conn,
+            doctor_name,
+            department,
+            new_date,
+            new_time,
+            duration
+        )
+
+        if availability_error:
+            return jsonify({
+                "error": availability_error
+            }), 400
+
+        # Check appointment overlap
+        new_start = parse_appointment_time(new_time)
+
+        new_end = new_start + timedelta(
+            minutes=duration
+        )
+
+        overlap = has_appointment_overlap(
+            conn,
+            doctor_name,
+            new_date,
+            new_start,
+            new_end,
+            exclude_id=appointment_id
+        )
+
+        if overlap:
+            return jsonify({
+                "error": "This appointment time overlaps with another booking."
+            }), 409
+
+        # Update appointment date and time
+        conn.execute("""
+            UPDATE appointments
+            SET appointment_date = ?,
+                appointment_time = ?
+            WHERE id = ?
+            AND status = 'Waiting'
+        """, (
+            new_date,
+            new_time,
+            appointment_id
+        ))
+
+        # Rearrange tokens on the previous date
+        rearrange_tokens_by_appointment_time(
+            conn,
+            old_date
+        )
+
+        # Rearrange tokens on the new date
+        if new_date != old_date:
+            new_tokens = rearrange_tokens_by_appointment_time(
+                conn,
+                new_date
+            )
+        else:
+            new_tokens = {}
+
+        # Get the patient's updated token
+        updated_appointment = conn.execute("""
+            SELECT token FROM appointments
+            WHERE id = ?
+        """, (appointment_id,)).fetchone()
+
+        new_token = updated_appointment["token"]
+
+        conn.commit()
+
+        return jsonify({
+            "message": "Appointment swapped and tokens rearranged successfully!",
+            "appointment_id": appointment_id,
+            "old_date": old_date,
+            "new_date": new_date,
+            "new_time": new_time,
+            "old_token": appointment["token"],
+            "new_token": new_token,
+            "status": "Waiting"
+        }), 200
+
+    except (sqlite3.IntegrityError, ValueError) as error:
+
+        conn.rollback()
+
+        return jsonify({
+            "error": str(error) or "Unable to swap appointment."
+        }), 409
+
+    except Exception as error:
+
+        conn.rollback()
+
+        print("Swap error:", error)
+
+        return jsonify({
+            "error": "An unexpected error occurred during swapping."
+        }), 500
+
+    finally:
+        conn.close()
+
+@app.route(
+    "/api/appointments/<int:appointment_id>/status",
+    methods=["PUT"]
+)
+def update_appointment_status(appointment_id):
+
+    data = request.get_json(silent=True) or {}
+
+    status = str(
+        data.get("status", "")
+    ).strip().title()
+
+    if status not in VALID_STATUSES:
+        return jsonify({
+            "error": "Invalid status."
+        }), 400
+
+    conn = get_db()
+
+    try:
+
+        # Lock the database while checking and updating
+        conn.execute("BEGIN IMMEDIATE")
+
+        # Check whether the appointment exists
+        appointment = conn.execute("""
+            SELECT id, status
+            FROM appointments
+            WHERE id = ?
+        """, (appointment_id,)).fetchone()
+
+        if not appointment:
+            return jsonify({
+                "error": "Appointment not found."
+            }), 404
+
+        # Allow only one consulting patient at a time
+        if status == "Consulting":
+
+            existing_consulting = conn.execute("""
+                SELECT id
+                FROM appointments
+                WHERE status = 'Consulting'
+                AND id != ?
+                LIMIT 1
+            """, (appointment_id,)).fetchone()
+
+            if existing_consulting:
+                return jsonify({
+                    "error": "Another patient is already consulting. Complete that consultation first."
+                }), 409
+
+            if appointment["status"] != "Waiting":
+                return jsonify({
+                    "error": "Only a waiting patient can start consultation."
+                }), 400
+
+        # Update appointment status
+        conn.execute("""
+            UPDATE appointments
+            SET status = ?
+            WHERE id = ?
+        """, (status, appointment_id))
+
+        conn.commit()
+
+        return jsonify({
+            "message": "Appointment status updated successfully!",
+            "appointment_id": appointment_id,
+            "status": status
+        }), 200
+
+    except Exception as error:
+
+        conn.rollback()
+        print("Status update error:", error)
+
+        return jsonify({
+            "error": "Could not update appointment status."
+        }), 500
+
+    finally:
+        conn.close()
+
+# =====================================
+# COMPLETE CONSULTATION
+# =====================================
+
+@app.route(
+    "/api/appointments/<int:appointment_id>/complete",
+    methods=["POST"]
+)
+def complete_appointment(appointment_id):
+
+    conn = get_db()
+
+    try:
+
+        cursor = conn.execute("""
+            UPDATE appointments
+            SET status = 'Completed'
+            WHERE id = ?
+            AND status IN ('Waiting', 'Consulting')
+        """, (appointment_id,))
+
+        if cursor.rowcount == 0:
+
+            return jsonify({
+                "error": "Appointment not found or already completed."
+            }), 404
+
+        conn.commit()
+
+        return jsonify({
+            "message": "Consultation completed successfully!",
+            "appointment_id": appointment_id,
+            "status": "Completed"
+        }), 200
+
+    finally:
+        conn.close()
+
+
+# =====================================
+# DASHBOARD STATISTICS
+# =====================================
+
+@app.route("/api/dashboard", methods=["GET"])
+def dashboard():
+
+    conn = get_db()
+
+    try:
+
+        total = conn.execute("""
+            SELECT COUNT(*) FROM appointments
+        """).fetchone()[0]
+
+        waiting = conn.execute("""
+            SELECT COUNT(*) FROM appointments
+            WHERE status = 'Waiting'
+        """).fetchone()[0]
+
+        consulting = conn.execute("""
+            SELECT COUNT(*) FROM appointments
+            WHERE status = 'Consulting'
+        """).fetchone()[0]
+
+        completed = conn.execute("""
+            SELECT COUNT(*) FROM appointments
+            WHERE status = 'Completed'
+        """).fetchone()[0]
+
+        cancelled = conn.execute("""
+            SELECT COUNT(*) FROM appointments
+            WHERE status = 'Cancelled'
+        """).fetchone()[0]
+
+        next_patient = conn.execute("""
+            SELECT token FROM appointments
+            WHERE status = 'Waiting'
+            ORDER BY id ASC
+            LIMIT 1
+        """).fetchone()
+
+        current_patient = conn.execute("""
+            SELECT token FROM appointments
+            WHERE status = 'Consulting'
+            ORDER BY id ASC
+            LIMIT 1
+        """).fetchone()
+
+        return jsonify({
+
+            "total_appointments": total,
+            "patients_waiting": waiting,
+            "currently_consulting": consulting,
+            "completed_appointments": completed,
+            "cancelled_appointments": cancelled,
+
+            "next_patient_token": (
+                next_patient["token"]
+                if next_patient else None
+            ),
+
+            "current_consulting_token": (
+                current_patient["token"]
+                if current_patient else None
+            ),
+
+            "estimated_waiting_time_minutes": waiting * 15
+
+        })
+
+    finally:
+        conn.close()
+
+
+# =====================================
+# SERVE CSS
+# =====================================
+
+@app.route("/style.css")
+def serve_css():
+    return send_from_directory(BASE_DIR, "style.css")
+
+
+# =====================================
+# SERVE JAVASCRIPT
+# =====================================
+
+@app.route("/script.js")
+def serve_js():
+    return send_from_directory(BASE_DIR, "script.js")
+
+
+# =====================================
+# START APPLICATION
+# =====================================
+
+if __name__ == "__main__":
+
+    initialize_database()
+
+    app.run(debug=True)
